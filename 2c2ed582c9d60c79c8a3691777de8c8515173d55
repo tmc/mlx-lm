@@ -1,0 +1,13 @@
+Rebased grpo-local branch onto latest upstream main
+- Date: 2025-10-27T12:04:01Z
+- Claude Code version: sonnet-4-5
+- Model: claude-sonnet-4-5-20250929
+- TTY:
+- PID: 91542
+- ITERM_SESSION_ID: w0t0p5:048E0CA8-4BB4-45B4-BBD6-BDA4656217D0
+- Resolved multiple merge conflicts in:
+  - mlx_lm/lora.py (imports, config, wandb integration)
+  - mlx_lm/tuner/datasets.py (GRPO dataset enhancements)
+  - mlx_lm/tuner/callbacks.py (WandB callback enhancements)
+  - mlx_lm/tuner/trainer.py (imports)
+- Successfully rebased 21 GRPO commits onto 250 upstream commits
