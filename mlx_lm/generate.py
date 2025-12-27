@@ -5,6 +5,7 @@ import contextlib
 import copy
 import functools
 import json
+import shutil
 import sys
 import time
 from collections import deque
@@ -210,11 +211,232 @@ def setup_arg_parser():
         help="Number of tokens to draft when using speculative decoding.",
         default=3,
     )
+    parser.add_argument(
+        "--gputrace",
+        type=str,
+        default=None,
+        help="Path prefix for GPU trace files (default: /tmp/mlx_lm.generate). "
+        "The .gputrace extension and range suffix will be added automatically.",
+    )
+    parser.add_argument(
+        "--gputrace-start",
+        type=str,
+        default=None,
+        help="When to start GPU tracing: 'loading', 'prefill', or token number (e.g., '5'). "
+        "Default: None (no tracing).",
+    )
+    parser.add_argument(
+        "--gputrace-end",
+        type=str,
+        default=None,
+        help="When to end GPU tracing: token number (e.g., '10') or 'end' for completion. "
+        "Default: 'end' when --gputrace-start is specified.",
+    )
+    parser.add_argument(
+        "--gputrace-split",
+        action="store_true",
+        help="Create separate trace files for loading, prefill, and generation phases.",
+    )
     return parser
 
 
 # A stream on the default device just for generation
 generation_stream = mx.new_thread_local_stream(mx.default_device())
+
+
+@dataclass
+class TraceConfig:
+    """Configuration for GPU tracing."""
+
+    prefix: Optional[str] = None
+    start: Optional[str] = None
+    end: Optional[str] = None
+    split: bool = False
+    trace_overhead: float = 0.0
+    traced_tokens: int = 0
+
+    def is_enabled(self) -> bool:
+        """Check if tracing is enabled."""
+        return self.start is not None or self.split
+
+    def parse_start(self) -> Tuple[str, Optional[int]]:
+        """
+        Parse the start parameter.
+
+        Returns:
+            Tuple of (phase, token_number) where phase is 'loading', 'prefill', or 'token'
+            and token_number is the token index for 'token' phase.
+        """
+        if self.start is None:
+            return None, None
+        if self.start == "loading":
+            return "loading", None
+        elif self.start == "prefill":
+            return "prefill", None
+        else:
+            try:
+                return "token", int(self.start)
+            except ValueError:
+                raise ValueError(
+                    f"Invalid --gputrace-start value: {self.start}. "
+                    "Must be 'loading', 'prefill', or a token number."
+                )
+
+    def parse_end(self) -> Tuple[str, Optional[int]]:
+        """
+        Parse the end parameter.
+
+        Returns:
+            Tuple of (phase, token_number) where phase is 'end', 'prefill', or 'token'
+            and token_number is the token index for 'token' phase.
+        """
+        if self.end is None or self.end == "end":
+            return "end", None
+        elif self.end == "prefill":
+            return "prefill", None
+        else:
+            try:
+                return "token", int(self.end)
+            except ValueError:
+                raise ValueError(
+                    f"Invalid --gputrace-end value: {self.end}. "
+                    "Must be 'end', 'prefill', or a token number."
+                )
+
+    def get_filename(
+        self, start_phase: str, start_token: Optional[int], end_phase: str, end_token: Optional[int]
+    ) -> str:
+        """
+        Generate the trace filename based on start and end points.
+
+        Args:
+            start_phase: 'loading', 'prefill', or 'token'
+            start_token: Token number for 'token' phase
+            end_phase: 'end', 'prefill', or 'token'
+            end_token: Token number for 'token' phase
+
+        Returns:
+            The full path for the trace file.
+        """
+        base = self.prefix or "/tmp/mlx_lm.generate"
+
+        # Build the suffix
+        parts = []
+
+        # Start part
+        if start_phase == "loading":
+            parts.append("loading")
+        elif start_phase == "prefill":
+            parts.append("prefill")
+        elif start_phase == "token":
+            parts.append(f"tokens_{start_token}")
+
+        # End part
+        if end_phase == "end":
+            parts.append("to_end")
+        elif end_phase == "prefill":
+            if start_phase == "prefill":
+                # Just prefill
+                return f"{base}_prefill.gputrace"
+            else:
+                parts.append("to_prefill")
+        elif end_phase == "token":
+            parts.append(f"to_{end_token}")
+
+        if len(parts) == 1:
+            suffix = parts[0]
+        else:
+            suffix = "_".join(parts)
+
+        return f"{base}_{suffix}.gputrace"
+
+
+def cleanup_gputrace(filename: str):
+    """
+    Remove a .gputrace directory if it exists.
+
+    Args:
+        filename: Path to the .gputrace file/directory
+    """
+    path = Path(filename)
+    if path.exists():
+        if path.is_dir():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
+
+
+class TraceState:
+    """Manages GPU trace capture state."""
+
+    def __init__(self, config: TraceConfig):
+        self.config = config
+        self.active_capture = False
+        self.current_file = None
+        self.trace_start_time = None
+
+    def should_start(self, phase: str, token_num: Optional[int] = None) -> bool:
+        """Check if we should start tracing at this point."""
+        if not self.config.is_enabled() or self.active_capture:
+            return False
+
+        start_phase, start_token = self.config.parse_start()
+
+        if start_phase == "loading" and phase == "loading":
+            return True
+        elif start_phase == "prefill" and phase == "prefill":
+            return True
+        elif start_phase == "token" and phase == "token" and token_num == start_token:
+            return True
+
+        return False
+
+    def should_stop(self, phase: str, token_num: Optional[int] = None) -> bool:
+        """Check if we should stop tracing at this point."""
+        if not self.active_capture:
+            return False
+
+        end_phase, end_token = self.config.parse_end()
+
+        if end_phase == "end" and phase == "end":
+            return True
+        elif end_phase == "prefill" and phase == "prefill_end":
+            return True
+        elif end_phase == "token" and phase == "token" and token_num == end_token:
+            return True
+
+        return False
+
+    def start_capture(self, filename: str, phase_label: str = ""):
+        """Start GPU capture to the specified file."""
+        if self.active_capture:
+            self.stop_capture()
+
+        if mx.metal.is_available():
+            # Cleanup existing trace directory if present
+            cleanup_gputrace(filename)
+            self.current_file = filename
+            print(f"🎬 Starting GPU trace{phase_label}: {filename}", flush=True)
+            self.trace_start_time = time.perf_counter()
+            mx.metal.start_capture(filename)
+            self.active_capture = True
+
+    def stop_capture(self, phase_label: str = ""):
+        """Stop active GPU capture."""
+        if self.active_capture and mx.metal.is_available():
+            stop_start = time.perf_counter()
+            print(f"🎬 Stopping GPU trace{phase_label}", flush=True)
+            mx.metal.stop_capture()
+            stop_elapsed = time.perf_counter() - stop_start
+
+            if self.trace_start_time is not None:
+                # Add the time spent between start and stop calls
+                self.config.trace_overhead += stop_elapsed
+                self.trace_start_time = None
+            if self.current_file:
+                print(f"✅ GPU trace captured: {self.current_file}", flush=True)
+            self.active_capture = False
+            self.current_file = None
 
 
 @contextlib.contextmanager
@@ -273,6 +495,8 @@ class GenerationResponse:
         generation_tps (float): The tokens-per-second for generation.
         peak_memory (float): The peak memory used so far in GB.
         finish_reason (str): The reason the response is being sent: "length", "stop" or `None`
+        trace_overhead (float): GPU trace overhead in seconds (0 if no tracing)
+        traced_tokens (int): Number of tokens traced (0 if no tracing)
     """
 
     text: str
@@ -285,6 +509,8 @@ class GenerationResponse:
     generation_tps: float
     peak_memory: float
     finish_reason: Optional[str] = None
+    trace_overhead: float = 0.0
+    traced_tokens: int = 0
 
 
 def maybe_quantize_kv_cache(prompt_cache, quantized_kv_start, kv_group_size, kv_bits):
@@ -310,6 +536,7 @@ def generate_step(
     quantized_kv_start: int = 0,
     prompt_progress_callback: Optional[Callable[[int, int], None]] = None,
     input_embeddings: Optional[mx.array] = None,
+    trace_config: Optional[TraceConfig] = None,
 ) -> Generator[Tuple[mx.array, mx.array], None, None]:
     """
     A generator producing token ids based on the given prompt from the model.
@@ -338,6 +565,7 @@ def generate_step(
            prompt tokens processed so far and the total number of prompt tokens.
         input_embeddings (mx.array, optional): Input embeddings to use instead of or in
           conjunction with prompt tokens. Default: ``None``.
+        trace_config (TraceConfig, optional): Configuration for GPU tracing. Default: ``None``.
 
     Yields:
         Tuple[mx.array, mx.array]: One token and a vector of log probabilities.
@@ -357,6 +585,9 @@ def generate_step(
         )
 
     tokens = None
+
+    # Initialize trace state if configured
+    trace_state = TraceState(trace_config) if trace_config else None
 
     # Create the KV cache for generation
     if prompt_cache is None:
@@ -413,6 +644,19 @@ def generate_step(
             return sampled, logprobs.squeeze(0)
 
     with mx.stream(generation_stream):
+        # Handle trace start for prefill phase or split mode
+        if trace_state:
+            if trace_config.split:
+                # In split mode, start prefill trace
+                base = trace_config.prefix or "/tmp/mlx_lm.generate"
+                filename = f"{base}_prefill.gputrace"
+                trace_state.start_capture(filename, " for prefill phase")
+            elif trace_state.should_start("prefill"):
+                start_phase, start_token = trace_config.parse_start()
+                end_phase, end_token = trace_config.parse_end()
+                filename = trace_config.get_filename(start_phase, start_token, end_phase, end_token)
+                trace_state.start_capture(filename, " at prefill")
+
         total_prompt_tokens = (
             len(input_embeddings) if input_embeddings is not None else len(prompt)
         )
@@ -443,22 +687,73 @@ def generate_step(
 
         y, logprobs = _step(input_tokens=prompt, input_embeddings=input_embeddings)
 
+        # Handle trace stop for prefill phase or split mode
+        if trace_state:
+            if trace_config.split:
+                # In split mode, stop prefill trace and start generation trace
+                trace_state.stop_capture(" after prefill phase")
+            elif trace_state.should_stop("prefill_end"):
+                trace_state.stop_capture(" at end of prefill")
+
     mx.async_eval(y, logprobs)
     n = 0
+
+    # Handle trace start for generation phase (token 0) or split mode
+    if trace_state:
+        if trace_config.split:
+            # In split mode, start generation trace
+            base = trace_config.prefix or "/tmp/mlx_lm.generate"
+            filename = f"{base}_generation.gputrace"
+            trace_state.start_capture(filename, " for generation phase")
+        elif trace_state.should_start("token", 0):
+            start_phase, start_token = trace_config.parse_start()
+            end_phase, end_token = trace_config.parse_end()
+            filename = trace_config.get_filename(start_phase, start_token, end_phase, end_token)
+            trace_state.start_capture(filename, f" at token {start_token}")
+
     while True:
-        if n != max_tokens:
-            next_y, next_logprobs = _step(y)
-            mx.async_eval(next_y, next_logprobs)
         if n == 0:
             mx.eval(y)
             prompt_progress_callback(total_prompt_tokens, total_prompt_tokens)
         if n == max_tokens:
             break
+
+        # Check if we should start tracing BEFORE computing next token
+        # This captures the GPU work that will produce the next token
+        if trace_state and not trace_config.split:
+            if trace_state.should_start("token", n):
+                start_phase, start_token = trace_config.parse_start()
+                end_phase, end_token = trace_config.parse_end()
+                filename = trace_config.get_filename(start_phase, start_token, end_phase, end_token)
+                trace_state.start_capture(filename, f" at token {n}")
+
+            # Check if we should stop tracing BEFORE computing next token
+            # With lookahead semantics: --gputrace-start=1 --gputrace-end=2
+            # captures GPU work at n=1 (which produces token 2), stops before n=2
+            if trace_state.should_stop("token", n):
+                trace_state.stop_capture(f" at token {n}")
+
+            # Track traced tokens if capture is active (after start/stop checks)
+            if trace_state.active_capture:
+                trace_state.config.traced_tokens += 1
+
+        # Compute next token (this is the GPU work we're tracing)
+        if n != max_tokens:
+            next_y, next_logprobs = _step(y)
+            mx.async_eval(next_y, next_logprobs)
+
         yield y.item(), logprobs
         if n % 256 == 0:
             mx.clear_cache()
         y, logprobs = next_y, next_logprobs
         n += 1
+
+    # Handle trace stop at end of generation
+    if trace_state:
+        if trace_config.split:
+            trace_state.stop_capture(" at end of generation")
+        elif trace_state.should_stop("end"):
+            trace_state.stop_capture(" at end")
 
 
 def speculative_generate_step(
@@ -651,6 +946,7 @@ def stream_generate(
     prompt: Union[str, mx.array, List[int]],
     max_tokens: int = 256,
     draft_model: Optional[nn.Module] = None,
+    trace_config: Optional[TraceConfig] = None,
     **kwargs,
 ) -> Generator[GenerationResponse, None, None]:
     """
@@ -688,6 +984,10 @@ def stream_generate(
     detokenizer = tokenizer.detokenizer
 
     kwargs["max_tokens"] = max_tokens
+    kwargs["trace_config"] = trace_config
+
+    # Extract trace_state from kwargs to pass trace info to responses
+    trace_state_ref = {"state": None}
 
     if draft_model is None:
         kwargs.pop("num_draft_tokens", None)
@@ -699,6 +999,7 @@ def stream_generate(
     else:
         kwargs.pop("max_kv_size", None)
         kwargs.pop("prompt_progress_callback", None)
+        kwargs.pop("trace_config", None)  # Speculative decoding doesn't support tracing yet
         token_generator = speculative_generate_step(
             prompt, model, draft_model, **kwargs
         )
@@ -716,6 +1017,10 @@ def stream_generate(
             if (n + 1) == max_tokens:
                 break
 
+            # Get trace info if available
+            trace_overhead = trace_config.trace_overhead if trace_config else 0.0
+            traced_tokens = trace_config.traced_tokens if trace_config else 0
+
             yield GenerationResponse(
                 text=detokenizer.last_segment,
                 token=token,
@@ -727,9 +1032,16 @@ def stream_generate(
                 generation_tps=(n + 1) / (time.perf_counter() - tic),
                 peak_memory=mx.get_peak_memory() / 1e9,
                 finish_reason=None,
+                trace_overhead=trace_overhead,
+                traced_tokens=traced_tokens,
             )
 
         detokenizer.finalize()
+
+        # Get final trace info
+        trace_overhead = trace_config.trace_overhead if trace_config else 0.0
+        traced_tokens = trace_config.traced_tokens if trace_config else 0
+
         yield GenerationResponse(
             text=detokenizer.last_segment,
             token=token,
@@ -741,6 +1053,8 @@ def stream_generate(
             generation_tps=(n + 1) / (time.perf_counter() - tic),
             peak_memory=mx.get_peak_memory() / 1e9,
             finish_reason="stop" if token in tokenizer.eos_token_ids else "length",
+            trace_overhead=trace_overhead,
+            traced_tokens=traced_tokens,
         )
 
 
@@ -749,6 +1063,7 @@ def generate(
     tokenizer: Union[PreTrainedTokenizer, TokenizerWrapper],
     prompt: Union[str, List[int]],
     verbose: bool = False,
+    trace_config: Optional[TraceConfig] = None,
     **kwargs,
 ) -> str:
     """
@@ -767,7 +1082,7 @@ def generate(
         print("=" * 10)
 
     text = ""
-    for response in stream_generate(model, tokenizer, prompt, **kwargs):
+    for response in stream_generate(model, tokenizer, prompt, trace_config=trace_config, **kwargs):
         if verbose:
             print(response.text, end="", flush=True)
         text += response.text
@@ -778,14 +1093,28 @@ def generate(
         if len(text) == 0:
             print("No text generated for this prompt")
             return
+        prompt_time = response.prompt_tokens / response.prompt_tps if response.prompt_tps > 0 else 0
+        generation_time = response.generation_tokens / response.generation_tps if response.generation_tps > 0 else 0
         print(
-            f"Prompt: {response.prompt_tokens} tokens, "
-            f"{response.prompt_tps:.3f} tokens-per-sec"
+            f"Prefill: {response.prompt_tokens} tokens, "
+            f"{response.prompt_tps:.3f} tokens-per-sec ({prompt_time:.3f}s)"
         )
-        print(
-            f"Generation: {response.generation_tokens} tokens, "
-            f"{response.generation_tps:.3f} tokens-per-sec"
-        )
+
+        # Show generation stats with trace overhead if applicable
+        if response.trace_overhead > 0 and response.traced_tokens > 0:
+            untraced_tokens = response.generation_tokens - response.traced_tokens
+            print(
+                f"Generation: {response.generation_tokens} tokens, "
+                f"{response.generation_tps:.3f} tokens-per-sec ({generation_time:.3f}s, excluding {response.trace_overhead:.3f}s GPU trace overhead)"
+            )
+            print(f"  - Traced: {response.traced_tokens} tokens")
+            print(f"  - Untraced: {untraced_tokens} tokens")
+        else:
+            print(
+                f"Generation: {response.generation_tokens} tokens, "
+                f"{response.generation_tps:.3f} tokens-per-sec ({generation_time:.3f}s)"
+            )
+
         print(f"Peak memory: {response.peak_memory:.3f} GB")
     return text
 
@@ -2102,6 +2431,36 @@ def main():
             )
     model_path = model_path or DEFAULT_MODEL
 
+    # Create trace configuration and handle loading phase if needed
+    trace_config = None
+    trace_state_loading = None
+    if args.gputrace_start or args.gputrace_split:
+        trace_config = TraceConfig(
+            prefix=args.gputrace,
+            start=args.gputrace_start,
+            end=args.gputrace_end,
+            split=args.gputrace_split,
+        )
+
+        # Handle loading phase trace if split mode or starting at loading
+        if trace_config.split:
+            base = trace_config.prefix or "/tmp/mlx_lm.generate"
+            loading_filename = f"{base}_loading.gputrace"
+            cleanup_gputrace(loading_filename)
+            if mx.metal.is_available():
+                print(f"🎬 Starting GPU trace for loading phase: {loading_filename}", flush=True)
+                mx.metal.start_capture(loading_filename)
+                trace_state_loading = True
+        elif trace_config.start == "loading":
+            start_phase, start_token = trace_config.parse_start()
+            end_phase, end_token = trace_config.parse_end()
+            loading_filename = trace_config.get_filename(start_phase, start_token, end_phase, end_token)
+            cleanup_gputrace(loading_filename)
+            if mx.metal.is_available():
+                print(f"🎬 Starting GPU trace at loading: {loading_filename}", flush=True)
+                mx.metal.start_capture(loading_filename)
+                trace_state_loading = True
+
     model, tokenizer = load(
         model_path,
         adapter_path=args.adapter_path,
@@ -2111,6 +2470,12 @@ def main():
     )
     for eos_token in args.extra_eos_token:
         tokenizer.add_eos_token(eos_token)
+
+    # Stop loading phase trace if active
+    if trace_state_loading and mx.metal.is_available():
+        print(f"🎬 Stopping GPU trace after loading phase", flush=True)
+        mx.metal.stop_capture()
+        trace_state_loading = False
 
     template_kwargs = {}
     if args.chat_template_config is not None:
@@ -2181,6 +2546,7 @@ def main():
         quantized_kv_start=args.quantized_kv_start,
         draft_model=draft_model,
         num_draft_tokens=args.num_draft_tokens,
+        trace_config=trace_config,
     )
     if not args.verbose:
         print(response)

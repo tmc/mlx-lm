@@ -104,6 +104,9 @@ class AttentionBlock(nn.Module):
         )
 
     def __call__(self, x: mx.array, mask: mx.array, cache=None) -> mx.array:
+        import os
+        debug = os.environ.get("MLX_DEBUG_LAYER0") == "1"
+
         B, L, _ = x.shape
         D = self.head_dim
         Hk = self.num_key_value_heads
@@ -111,6 +114,9 @@ class AttentionBlock(nn.Module):
         q = self.q_proj(x).reshape(B, L, -1, D).swapaxes(1, 2)
         k = self.k_proj(x).reshape(B, L, -1, D).swapaxes(1, 2)
         v = self.v_proj(x).reshape(B, L, -1, D).swapaxes(1, 2)
+
+        if debug:
+            print(f"[PYTHON-ATTN-PRE-ROPE] q max={q.max():.6f}, k max={k.max():.6f} (before RoPE)")
 
         if cache is not None:
             q = self.rope(q, offset=cache.offset)
@@ -120,11 +126,25 @@ class AttentionBlock(nn.Module):
             q = self.rope(q)
             k = self.rope(k)
 
+        if debug:
+            print(f"[PYTHON-ATTN-POST-ROPE] q max={q.max():.6f}, k max={k.max():.6f} (after RoPE, offset={cache.offset if cache else 0})")
+
+        if debug:
+            print(f"[PYTHON-ATTN-QKV] q max={q.max():.6f}, k max={k.max():.6f}, v max={v.max():.6f}, scale={self.sm_scale:.6f}")
+
         v_hat = scaled_dot_product_attention(
             q, k, v, cache, self.sm_scale, mask=mask, sinks=self.sinks
         )
 
-        return self.o_proj(v_hat.swapaxes(1, 2).reshape(B, L, -1))
+        if debug:
+            print(f"[PYTHON-ATTN-VHAT] vHat max={v_hat.max():.6f} (before oProj)")
+
+        out = self.o_proj(v_hat.swapaxes(1, 2).reshape(B, L, -1))
+
+        if debug:
+            print(f"[PYTHON-ATTN-OUT] out max={out.max():.6f} (after oProj)")
+
+        return out
 
 
 class MLPBlock(nn.Module):
@@ -176,16 +196,45 @@ class TransformerBlock(nn.Module):
             config.hidden_size, config.rms_norm_eps
         )
 
-    def __call__(self, x: mx.array, mask: mx.array, cache=None) -> mx.array:
+    def __call__(self, x: mx.array, mask: mx.array, cache=None, layer_idx: int = -1) -> mx.array:
+        import os
+        debug = os.environ.get("MLX_DEBUG_LAYER0") == "1"
+
+        if debug and layer_idx == 0:
+            print(f"[PYTHON-LAYER{layer_idx}] BLOCK-IN: shape={x.shape}, dtype={x.dtype}, max={x.max():.6f}, mean={x.mean():.6f}")
+
         residual = x
         x = self.input_layernorm(x)
+
+        if debug and layer_idx == 0:
+            print(f"[PYTHON-LAYER{layer_idx}] BLOCK-NORM1: shape={x.shape}, dtype={x.dtype}, max={x.max():.6f}, mean={x.mean():.6f}")
+
         x = self.self_attn(x, mask, cache)
+
+        if debug and layer_idx == 0:
+            print(f"[PYTHON-LAYER{layer_idx}] BLOCK-ATTN: shape={x.shape}, dtype={x.dtype}, max={x.max():.6f}, mean={x.mean():.6f}")
+
         x = residual + x
+
+        if debug and layer_idx == 0:
+            print(f"[PYTHON-LAYER{layer_idx}] AFTER-RESID1: shape={x.shape}, dtype={x.dtype}, max={x.max():.6f}, mean={x.mean():.6f}")
 
         residual = x
         x = self.post_attention_layernorm(x)
+
+        if debug and layer_idx == 0:
+            print(f"[PYTHON-LAYER{layer_idx}] BLOCK-NORM2: shape={x.shape}, dtype={x.dtype}, max={x.max():.6f}, mean={x.mean():.6f}")
+
         x = self.mlp(x)
+
+        if debug and layer_idx == 0:
+            print(f"[PYTHON-LAYER{layer_idx}] BLOCK-MLP: shape={x.shape}, dtype={x.dtype}, max={x.max():.6f}, mean={x.mean():.6f}")
+
         x = residual + x
+
+        if debug and layer_idx == 0:
+            print(f"[PYTHON-LAYER{layer_idx}] BLOCK-OUT: shape={x.shape}, dtype={x.dtype}, max={x.max():.6f}, mean={x.mean():.6f}")
+
         return x
 
 
@@ -209,10 +258,16 @@ class GptOssMoeModel(nn.Module):
         cache=None,
         input_embeddings: Optional[mx.array] = None,
     ):
+        import os
+        debug = os.environ.get("MLX_DEBUG_LAYER0") == "1"
+
         if input_embeddings is not None:
             x = input_embeddings
         else:
             x = self.embed_tokens(inputs)
+
+        if debug:
+            print(f"[PYTHON] EMBEDDINGS: shape={x.shape}, dtype={x.dtype}, max={x.max():.6f}, mean={x.mean():.6f}")
 
         if cache is None:
             cache = [None] * len(self.layers)
@@ -222,10 +277,14 @@ class GptOssMoeModel(nn.Module):
             x, cache[self.swa_idx], window_size=self.window_size
         )
 
-        for layer, c, layer_type in zip(self.layers, cache, self.layer_types):
+        for layer_idx, (layer, c, layer_type) in enumerate(zip(self.layers, cache, self.layer_types)):
             mask = full_mask if layer_type == "full_attention" else swa_mask
-            x = layer(x, mask, c)
+            x = layer(x, mask, c, layer_idx=layer_idx)
         x = self.norm(x)
+
+        if debug:
+            print(f"[PYTHON] FINAL_NORM: shape={x.shape}, dtype={x.dtype}, max={x.max():.6f}, mean={x.mean():.6f}, std={x.std():.6f}")
+
         return x
 
 

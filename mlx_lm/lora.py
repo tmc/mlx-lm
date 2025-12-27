@@ -279,6 +279,9 @@ def train_model(
         max_seq_length=args.max_seq_length,
         grad_checkpoint=args.grad_checkpoint,
         grad_accumulation_steps=args.grad_accumulation_steps,
+        gpu_trace_path=args.gpu_trace_path,
+        gpu_trace_start_iter=args.gpu_trace_start_iter,
+        gpu_trace_end_iter=args.gpu_trace_end_iter,
     )
 
     # Initialize the selected optimizer
