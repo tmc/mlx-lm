@@ -1966,6 +1966,15 @@ class BatchGenerator:
             self._old_wired_limit = None
 
     def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
         self.close()
 
     @contextlib.contextmanager
