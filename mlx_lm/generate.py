@@ -9,6 +9,7 @@ import os
 import shutil
 import sys
 import time
+import warnings
 from collections import deque
 from dataclasses import dataclass
 from functools import partial
@@ -253,8 +254,6 @@ class TraceConfig:
     start: Optional[str] = None
     end: Optional[str] = None
     split: bool = False
-    trace_overhead: float = 0.0
-    traced_tokens: int = 0
 
     def is_enabled(self) -> bool:
         """Check if tracing is enabled."""
@@ -375,6 +374,8 @@ class TraceState:
         self.active_capture = False
         self.current_file = None
         self.trace_start_time = None
+        self.trace_overhead = 0.0
+        self.traced_tokens = 0
 
     def should_start(self, phase: str, token_num: Optional[int] = None) -> bool:
         """Check if we should start tracing at this point."""
@@ -419,7 +420,16 @@ class TraceState:
             self.current_file = filename
             print(f"🎬 Starting GPU trace{phase_label}: {filename}", flush=True)
             self.trace_start_time = time.perf_counter()
-            mx.metal.start_capture(filename)
+            start_start = time.perf_counter()
+            try:
+                mx.metal.start_capture(filename)
+            except Exception as exc:
+                print(f"⚠️ Failed to start GPU trace{phase_label}: {exc}", flush=True)
+                self.current_file = None
+                self.trace_start_time = None
+                self.active_capture = False
+                return
+            self.trace_overhead += time.perf_counter() - start_start
             self.active_capture = True
 
     def stop_capture(self, phase_label: str = ""):
@@ -427,12 +437,20 @@ class TraceState:
         if self.active_capture and mx.metal.is_available():
             stop_start = time.perf_counter()
             print(f"🎬 Stopping GPU trace{phase_label}", flush=True)
-            mx.metal.stop_capture()
+            try:
+                mx.metal.stop_capture()
+            except Exception as exc:
+                self.trace_overhead += time.perf_counter() - stop_start
+                print(f"⚠️ Failed to stop GPU trace{phase_label}: {exc}", flush=True)
+                self.active_capture = False
+                self.current_file = None
+                self.trace_start_time = None
+                return
             stop_elapsed = time.perf_counter() - stop_start
 
             if self.trace_start_time is not None:
-                # Add the time spent between start and stop calls
-                self.config.trace_overhead += stop_elapsed
+                # Count only capture API call overhead, not the traced work itself.
+                self.trace_overhead += stop_elapsed
                 self.trace_start_time = None
             if self.current_file:
                 print(f"✅ GPU trace captured: {self.current_file}", flush=True)
@@ -538,6 +556,7 @@ def generate_step(
     prompt_progress_callback: Optional[Callable[[int, int], None]] = None,
     input_embeddings: Optional[mx.array] = None,
     trace_config: Optional[TraceConfig] = None,
+    trace_state: Optional[TraceState] = None,
 ) -> Generator[Tuple[mx.array, mx.array], None, None]:
     """
     A generator producing token ids based on the given prompt from the model.
@@ -567,6 +586,7 @@ def generate_step(
         input_embeddings (mx.array, optional): Input embeddings to use instead of or in
           conjunction with prompt tokens. Default: ``None``.
         trace_config (TraceConfig, optional): Configuration for GPU tracing. Default: ``None``.
+        trace_state (TraceState, optional): Runtime state for GPU tracing. Default: ``None``.
 
     Yields:
         Tuple[mx.array, mx.array]: One token and a vector of log probabilities.
@@ -587,8 +607,11 @@ def generate_step(
 
     tokens = None
 
-    # Initialize trace state if configured
-    trace_state = TraceState(trace_config) if trace_config else None
+    # Initialize trace state if configured.
+    if trace_state is not None:
+        trace_config = trace_state.config
+    elif trace_config is not None:
+        trace_state = TraceState(trace_config)
 
     # Create the KV cache for generation
     if prompt_cache is None:
@@ -721,22 +744,23 @@ def generate_step(
 
         # Check if we should start tracing BEFORE computing next token
         # This captures the GPU work that will produce the next token
-        if trace_state and not trace_config.split:
-            if trace_state.should_start("token", n):
-                start_phase, start_token = trace_config.parse_start()
-                end_phase, end_token = trace_config.parse_end()
-                filename = trace_config.get_filename(start_phase, start_token, end_phase, end_token)
-                trace_state.start_capture(filename, f" at token {n}")
+        if trace_state:
+            if not trace_config.split:
+                if trace_state.should_start("token", n):
+                    start_phase, start_token = trace_config.parse_start()
+                    end_phase, end_token = trace_config.parse_end()
+                    filename = trace_config.get_filename(start_phase, start_token, end_phase, end_token)
+                    trace_state.start_capture(filename, f" at token {n}")
 
-            # Check if we should stop tracing BEFORE computing next token
-            # With lookahead semantics: --gputrace-start=1 --gputrace-end=2
-            # captures GPU work at n=1 (which produces token 2), stops before n=2
-            if trace_state.should_stop("token", n):
-                trace_state.stop_capture(f" at token {n}")
+                # Check if we should stop tracing BEFORE computing next token
+                # With lookahead semantics: --gputrace-start=1 --gputrace-end=2
+                # captures GPU work at n=1 (which produces token 2), stops before n=2
+                if trace_state.should_stop("token", n):
+                    trace_state.stop_capture(f" at token {n}")
 
-            # Track traced tokens if capture is active (after start/stop checks)
+            # Track traced tokens if capture is active (after start/stop checks).
             if trace_state.active_capture:
-                trace_state.config.traced_tokens += 1
+                trace_state.traced_tokens += 1
 
         # Compute next token (this is the GPU work we're tracing)
         if n != max_tokens:
@@ -948,6 +972,7 @@ def stream_generate(
     max_tokens: int = 256,
     draft_model: Optional[nn.Module] = None,
     trace_config: Optional[TraceConfig] = None,
+    trace_state: Optional[TraceState] = None,
     **kwargs,
 ) -> Generator[GenerationResponse, None, None]:
     """
@@ -963,6 +988,10 @@ def stream_generate(
         draft_model (Optional[nn.Module]): An optional draft model. If provided
           then speculative decoding is used. The draft model must use the same
           tokenizer as the main model. Default: ``None``.
+        trace_config (TraceConfig, optional): Configuration for GPU tracing.
+          Default: ``None``.
+        trace_state (TraceState, optional): Runtime state for GPU tracing.
+          Default: ``None``.
         kwargs: The remaining options get passed to :func:`generate_step`.
           See :func:`generate_step` for more details.
 
@@ -985,13 +1014,16 @@ def stream_generate(
     detokenizer = tokenizer.detokenizer
 
     kwargs["max_tokens"] = max_tokens
+    if trace_state is not None:
+        trace_config = trace_state.config
+    elif trace_config is not None:
+        trace_state = TraceState(trace_config)
     kwargs["trace_config"] = trace_config
-
-    # Extract trace_state from kwargs to pass trace info to responses
-    trace_state_ref = {"state": None}
 
     if draft_model is None:
         kwargs.pop("num_draft_tokens", None)
+        if trace_state is not None:
+            kwargs["trace_state"] = trace_state
         token_generator = generate_step(prompt, model, **kwargs)
         # from_draft always false for non-speculative generation
         token_generator = (
@@ -1000,7 +1032,17 @@ def stream_generate(
     else:
         kwargs.pop("max_kv_size", None)
         kwargs.pop("prompt_progress_callback", None)
+        if trace_config and trace_config.is_enabled():
+            warnings.warn(
+                "GPU tracing is not supported with draft models; disabling tracing.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        if trace_state and trace_state.active_capture:
+            trace_state.stop_capture(" before speculative generation")
         kwargs.pop("trace_config", None)  # Speculative decoding doesn't support tracing yet
+        kwargs.pop("trace_state", None)
+        trace_state = None
         token_generator = speculative_generate_step(
             prompt, model, draft_model, **kwargs
         )
@@ -1019,8 +1061,8 @@ def stream_generate(
                 break
 
             # Get trace info if available
-            trace_overhead = trace_config.trace_overhead if trace_config else 0.0
-            traced_tokens = trace_config.traced_tokens if trace_config else 0
+            trace_overhead = trace_state.trace_overhead if trace_state else 0.0
+            traced_tokens = trace_state.traced_tokens if trace_state else 0
 
             yield GenerationResponse(
                 text=detokenizer.last_segment,
@@ -1040,8 +1082,8 @@ def stream_generate(
         detokenizer.finalize()
 
         # Get final trace info
-        trace_overhead = trace_config.trace_overhead if trace_config else 0.0
-        traced_tokens = trace_config.traced_tokens if trace_config else 0
+        trace_overhead = trace_state.trace_overhead if trace_state else 0.0
+        traced_tokens = trace_state.traced_tokens if trace_state else 0
 
         yield GenerationResponse(
             text=detokenizer.last_segment,
@@ -2444,6 +2486,7 @@ def main():
     # Create trace configuration and handle loading phase if needed
     trace_config = None
     trace_state_loading = None
+    generation_trace_state = None
     if args.gputrace_start or args.gputrace_split:
         trace_config = TraceConfig(
             prefix=args.gputrace,
@@ -2456,20 +2499,14 @@ def main():
         if trace_config.split:
             base = trace_config.prefix or "/tmp/mlx_lm.generate"
             loading_filename = f"{base}_loading.gputrace"
-            cleanup_gputrace(loading_filename)
-            if mx.metal.is_available():
-                print(f"🎬 Starting GPU trace for loading phase: {loading_filename}", flush=True)
-                mx.metal.start_capture(loading_filename)
-                trace_state_loading = True
+            trace_state_loading = TraceState(trace_config)
+            trace_state_loading.start_capture(loading_filename, " for loading phase")
         elif trace_config.start == "loading":
             start_phase, start_token = trace_config.parse_start()
             end_phase, end_token = trace_config.parse_end()
             loading_filename = trace_config.get_filename(start_phase, start_token, end_phase, end_token)
-            cleanup_gputrace(loading_filename)
-            if mx.metal.is_available():
-                print(f"🎬 Starting GPU trace at loading: {loading_filename}", flush=True)
-                mx.metal.start_capture(loading_filename)
-                trace_state_loading = True
+            trace_state_loading = TraceState(trace_config)
+            trace_state_loading.start_capture(loading_filename, " at loading")
 
     model, tokenizer = load(
         model_path,
@@ -2482,10 +2519,11 @@ def main():
         tokenizer.add_eos_token(eos_token)
 
     # Stop loading phase trace if active
-    if trace_state_loading and mx.metal.is_available():
-        print(f"🎬 Stopping GPU trace after loading phase", flush=True)
-        mx.metal.stop_capture()
-        trace_state_loading = False
+    if trace_state_loading:
+        if trace_config.split:
+            trace_state_loading.stop_capture(" after loading phase")
+        else:
+            generation_trace_state = trace_state_loading
 
     template_kwargs = {}
     if args.chat_template_config is not None:
@@ -2557,6 +2595,7 @@ def main():
         draft_model=draft_model,
         num_draft_tokens=args.num_draft_tokens,
         trace_config=trace_config,
+        trace_state=generation_trace_state,
     )
     if not args.verbose:
         print(response)
