@@ -137,6 +137,8 @@ dmypy.json
 .claude/
 
 # Local issue-tracker state
+.beads/.beads/
+.beads/.local_version
 tests/.beads/
 
 # .DS_Store files
