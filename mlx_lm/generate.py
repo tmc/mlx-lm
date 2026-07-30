@@ -63,6 +63,45 @@ def parse_logit_bias(value):
         raise argparse.ArgumentTypeError("expected TOKEN:BIAS") from error
 
 
+def parse_prompt_token_ids(value):
+    source = value
+    if value.startswith("@"):
+        filename = value[1:]
+        if not filename:
+            raise argparse.ArgumentTypeError(
+                "expected token IDs or @FILE for --prompt-token-ids"
+            )
+        path = Path(filename).expanduser()
+        try:
+            source = path.read_text(encoding="utf-8")
+        except OSError as error:
+            raise argparse.ArgumentTypeError(
+                f"read prompt token IDs from {path}: {error}"
+            ) from error
+
+    source = source.strip()
+    if not source:
+        raise argparse.ArgumentTypeError("prompt token IDs must not be empty")
+
+    fields = source.split(",")
+    if any(not field.strip() for field in fields):
+        raise argparse.ArgumentTypeError(
+            "prompt token IDs must be non-negative integers separated by commas or spaces"
+        )
+
+    token_ids = []
+    for field in fields:
+        for token in field.split():
+            if not token.isascii() or not token.isdigit():
+                raise argparse.ArgumentTypeError(
+                    "prompt token IDs must be non-negative integers separated by commas or spaces"
+                )
+            token_ids.append(int(token))
+    if not token_ids:
+        raise argparse.ArgumentTypeError("prompt token IDs must not be empty")
+    return token_ids
+
+
 def setup_arg_parser():
     """Set up and return the argument parser."""
     parser = argparse.ArgumentParser(description="LLM inference script")
@@ -97,11 +136,21 @@ def setup_arg_parser():
         default=None,
         help="System prompt to be used for the chat template",
     )
-    parser.add_argument(
+    prompt_group = parser.add_mutually_exclusive_group()
+    prompt_group.add_argument(
         "--prompt",
         "-p",
         default=DEFAULT_PROMPT,
         help="Message to be processed by the model ('-' reads from stdin)",
+    )
+    prompt_group.add_argument(
+        "--prompt-token-ids",
+        type=parse_prompt_token_ids,
+        metavar="IDS|@FILE",
+        help=(
+            "Raw prompt token IDs separated by commas or spaces, or @FILE. "
+            "Bypasses chat templates and prompt tokenization."
+        ),
     )
     parser.add_argument(
         "--prefill-response",
@@ -180,6 +229,23 @@ def setup_arg_parser():
         type=str2bool,
         default=True,
         help="Log verbose output when 'True' or 'T' or only print the response when 'False' or 'F'",
+    )
+    parser.add_argument(
+        "--print-token-ids",
+        action="store_true",
+        help="Print generated token IDs as a JSON array.",
+    )
+    parser.add_argument(
+        "--decode-timing-skip",
+        type=int,
+        default=0,
+        help="Post-prefill decode evaluations to skip before timing.",
+    )
+    parser.add_argument(
+        "--decode-timing-evals",
+        type=int,
+        default=0,
+        help="Post-prefill decode evaluations to time.",
     )
     parser.add_argument(
         "--max-kv-size",
@@ -261,6 +327,147 @@ def setup_arg_parser():
 
 # A stream on the default device just for generation
 generation_stream = mx.new_thread_local_stream(mx.default_device())
+
+
+@dataclass(frozen=True)
+class DecodeTimingStats:
+    """Statistics for a producer-side decode evaluation window."""
+
+    skip: int
+    requested_evaluations: int
+    completed_evaluations: int
+    elapsed_ns: int
+    evaluations_per_second: float
+    complete: bool
+
+    def as_dict(self) -> dict:
+        return {
+            "skip": self.skip,
+            "requested_evaluations": self.requested_evaluations,
+            "completed_evaluations": self.completed_evaluations,
+            "elapsed_ns": self.elapsed_ns,
+            "evaluations_per_second": self.evaluations_per_second,
+            "complete": self.complete,
+        }
+
+
+class _DecodeTimingWindow:
+    """Track a producer-side post-prefill decode evaluation window."""
+
+    def __init__(
+        self,
+        skip: int,
+        evaluations: int,
+        *,
+        now: Callable[[], int] = time.perf_counter_ns,
+        synchronize: Callable[[], None] = mx.synchronize,
+    ):
+        if skip < 0:
+            raise ValueError("decode timing skip must be non-negative")
+        if evaluations <= 0:
+            raise ValueError("decode timing evaluations must be positive")
+
+        self.skip = skip
+        self.evaluations = evaluations
+        self._now = now
+        self._synchronize = synchronize
+        self._started = False
+        self._complete = False
+        self._paused = False
+        self._active_start = 0
+        self._elapsed_ns = 0
+        self._completed = 0
+
+    def before_evaluation(self, ordinal: int) -> None:
+        if self._started or ordinal != self.skip:
+            return
+        self._synchronize()
+        self._started = True
+        self._active_start = self._now()
+
+    def after_evaluation(self, ordinal: int) -> None:
+        if (
+            not self._started
+            or self._complete
+            or ordinal < self.skip
+            or ordinal >= self.skip + self.evaluations
+        ):
+            return
+        self._completed += 1
+        if self._completed != self.evaluations:
+            return
+        self._synchronize()
+        self._elapsed_ns += self._now() - self._active_start
+        self._active_start = 0
+        self._complete = True
+
+    def pause(self) -> None:
+        if not self._started or self._complete or self._paused:
+            return
+        self._elapsed_ns += self._now() - self._active_start
+        self._active_start = 0
+        self._paused = True
+
+    def resume(self) -> None:
+        if not self._started or self._complete or not self._paused:
+            return
+        self._active_start = self._now()
+        self._paused = False
+
+    def stats(self) -> DecodeTimingStats:
+        elapsed_ns = self._elapsed_ns
+        if self._started and not self._complete and not self._paused:
+            elapsed_ns += self._now() - self._active_start
+        evaluations_per_second = 0.0
+        if self._complete and elapsed_ns > 0:
+            evaluations_per_second = self._completed * 1e9 / elapsed_ns
+        return DecodeTimingStats(
+            skip=self.skip,
+            requested_evaluations=self.evaluations,
+            completed_evaluations=self._completed,
+            elapsed_ns=elapsed_ns,
+            evaluations_per_second=evaluations_per_second,
+            complete=self._complete,
+        )
+
+    def require_complete(self) -> DecodeTimingStats:
+        stats = self.stats()
+        if not stats.complete:
+            raise RuntimeError(
+                "steady decode window incomplete: "
+                f"completed {stats.completed_evaluations} of "
+                f"{stats.requested_evaluations} evaluations"
+            )
+        return stats
+
+
+def _new_decode_timing_window(
+    skip: int,
+    evaluations: int,
+    *,
+    max_tokens: Optional[int] = None,
+    now: Callable[[], int] = time.perf_counter_ns,
+    synchronize: Callable[[], None] = mx.synchronize,
+) -> Optional[_DecodeTimingWindow]:
+    if skip < 0:
+        raise ValueError("decode timing skip must be non-negative")
+    if evaluations < 0:
+        raise ValueError("decode timing evaluations must be non-negative")
+    if evaluations == 0:
+        if skip != 0:
+            raise ValueError("decode timing skip requires decode timing evaluations")
+        return None
+    if max_tokens is not None and max_tokens >= 0 and skip + evaluations > max_tokens:
+        raise ValueError(
+            f"decode timing window [{skip},{skip + evaluations}) "
+            f"exceeds max tokens {max_tokens}"
+        )
+    return _DecodeTimingWindow(
+        skip,
+        evaluations,
+        now=now,
+        synchronize=synchronize,
+    )
 
 
 @dataclass
@@ -574,6 +781,7 @@ def generate_step(
     input_embeddings: Optional[mx.array] = None,
     trace_config: Optional[TraceConfig] = None,
     trace_state: Optional[TraceState] = None,
+    decode_timing: Optional[_DecodeTimingWindow] = None,
 ) -> Generator[Tuple[mx.array, mx.array], None, None]:
     """
     A generator producing token ids based on the given prompt from the model.
@@ -604,6 +812,8 @@ def generate_step(
           conjunction with prompt tokens. Default: ``None``.
         trace_config (TraceConfig, optional): Configuration for GPU tracing. Default: ``None``.
         trace_state (TraceState, optional): Runtime state for GPU tracing. Default: ``None``.
+        decode_timing (_DecodeTimingWindow, optional): Producer-side decode
+          evaluation timing state. Default: ``None``.
 
     Yields:
         Tuple[mx.array, mx.array]: One token and a vector of log probabilities.
@@ -781,10 +991,21 @@ def generate_step(
 
         # Compute next token (this is the GPU work we're tracing)
         if n != max_tokens:
+            if decode_timing is not None:
+                decode_timing.before_evaluation(n)
             next_y, next_logprobs = _step(y)
             mx.async_eval(next_y, next_logprobs)
+            if decode_timing is not None:
+                decode_timing.after_evaluation(n)
 
-        yield y.item(), logprobs
+        token = y.item()
+        if decode_timing is not None:
+            decode_timing.pause()
+        try:
+            yield token, logprobs
+        finally:
+            if decode_timing is not None:
+                decode_timing.resume()
         if n % 256 == 0:
             mx.clear_cache()
         y, logprobs = next_y, next_logprobs
@@ -990,6 +1211,7 @@ def stream_generate(
     draft_model: Optional[nn.Module] = None,
     trace_config: Optional[TraceConfig] = None,
     trace_state: Optional[TraceState] = None,
+    decode_timing: Optional[_DecodeTimingWindow] = None,
     **kwargs,
 ) -> Generator[GenerationResponse, None, None]:
     """
@@ -1009,6 +1231,8 @@ def stream_generate(
           Default: ``None``.
         trace_state (TraceState, optional): Runtime state for GPU tracing.
           Default: ``None``.
+        decode_timing (_DecodeTimingWindow, optional): Producer-side decode
+          evaluation timing state. Default: ``None``.
         kwargs: The remaining options get passed to :func:`generate_step`.
           See :func:`generate_step` for more details.
 
@@ -1016,6 +1240,9 @@ def stream_generate(
         GenerationResponse: An instance containing the generated text segment and
             associated metadata. See :class:`GenerationResponse` for details.
     """
+    if draft_model is not None and decode_timing is not None:
+        raise ValueError("decode timing does not support speculative generation")
+
     if not isinstance(tokenizer, TokenizerWrapper):
         tokenizer = TokenizerWrapper(tokenizer)
 
@@ -1039,6 +1266,7 @@ def stream_generate(
 
     if draft_model is None:
         kwargs.pop("num_draft_tokens", None)
+        kwargs["decode_timing"] = decode_timing
         if trace_state is not None:
             kwargs["trace_state"] = trace_state
         token_generator = generate_step(prompt, model, **kwargs)
@@ -1118,34 +1346,31 @@ def stream_generate(
         )
 
 
-def generate(
+def _generate(
     model: nn.Module,
     tokenizer: Union[PreTrainedTokenizer, TokenizerWrapper],
     prompt: Union[str, List[int]],
     verbose: bool = False,
     trace_config: Optional[TraceConfig] = None,
+    token_ids: Optional[List[int]] = None,
     **kwargs,
 ) -> str:
-    """
-    Generate a complete response from the model.
-
-    Args:
-       model (nn.Module): The language model.
-       tokenizer (PreTrainedTokenizer): The tokenizer.
-       prompt (Union[str, List[int]]): The input prompt string or integer tokens.
-       verbose (bool): If ``True``, print tokens and timing information.
-           Default: ``False``.
-       kwargs: The remaining options get passed to :func:`stream_generate`.
-          See :func:`stream_generate` for more details.
-    """
     if verbose:
         print("=" * 10)
 
     text = ""
-    for response in stream_generate(model, tokenizer, prompt, trace_config=trace_config, **kwargs):
+    decode_timing = kwargs.get("decode_timing")
+    for response in stream_generate(
+        model, tokenizer, prompt, trace_config=trace_config, **kwargs
+    ):
+        if token_ids is not None:
+            token_ids.append(int(response.token))
         if verbose:
             print(response.text, end="", flush=True)
         text += response.text
+
+    if decode_timing is not None:
+        decode_timing.require_complete()
 
     if verbose:
         print()
@@ -1177,6 +1402,95 @@ def generate(
 
         print(f"Peak memory: {response.peak_memory:.3f} GB")
     return text
+
+
+def generate(
+    model: nn.Module,
+    tokenizer: Union[PreTrainedTokenizer, TokenizerWrapper],
+    prompt: Union[str, List[int]],
+    verbose: bool = False,
+    trace_config: Optional[TraceConfig] = None,
+    **kwargs,
+) -> str:
+    """
+    Generate a complete response from the model.
+
+    Args:
+       model (nn.Module): The language model.
+       tokenizer (PreTrainedTokenizer): The tokenizer.
+       prompt (Union[str, List[int]]): The input prompt string or integer tokens.
+       verbose (bool): If ``True``, print tokens and timing information.
+           Default: ``False``.
+       kwargs: The remaining options get passed to :func:`stream_generate`.
+          See :func:`stream_generate` for more details.
+    """
+    return _generate(
+        model,
+        tokenizer,
+        prompt,
+        verbose=verbose,
+        trace_config=trace_config,
+        **kwargs,
+    )
+
+
+def _format_generated_token_ids(token_ids: List[int]) -> str:
+    return f"Generated token IDs: {json.dumps(token_ids)}"
+
+
+def _format_decode_timing(stats: DecodeTimingStats) -> str:
+    elapsed_seconds = stats.elapsed_ns / 1e9
+    return (
+        f"Steady decode: {stats.completed_evaluations} evaluations, "
+        f"{stats.evaluations_per_second:.3f} evaluations-per-sec "
+        f"({elapsed_seconds:.3f}s, skip {stats.skip})"
+    )
+
+
+def _format_decode_timing_json(stats: DecodeTimingStats) -> str:
+    return (
+        "Steady decode JSON: "
+        f"{json.dumps(stats.as_dict(), separators=(',', ':'))}"
+    )
+
+
+def _prepare_prompt(args, tokenizer, using_cache, template_kwargs):
+    if args.prompt_token_ids is not None:
+        return args.prompt_token_ids
+
+    prompt = args.prompt.replace("\\n", "\n").replace("\\t", "\t")
+    prompt = sys.stdin.read() if prompt == "-" else prompt
+    if not args.ignore_chat_template and tokenizer.has_chat_template:
+        if args.system_prompt is not None:
+            messages = [{"role": "system", "content": args.system_prompt}]
+        else:
+            messages = []
+        messages.append({"role": "user", "content": prompt})
+
+        has_prefill = args.prefill_response is not None
+        if has_prefill:
+            messages.append({"role": "assistant", "content": args.prefill_response})
+        prompt = tokenizer.apply_chat_template(
+            messages,
+            tokenize=False,
+            continue_final_message=has_prefill,
+            add_generation_prompt=not has_prefill,
+            **template_kwargs,
+        )
+
+        # Treat the prompt as a suffix assuming that the prefix is in the
+        # stored kv cache.
+        if using_cache:
+            messages[-1]["content"] = "<query>"
+            test_prompt = tokenizer.apply_chat_template(
+                messages,
+                tokenize=False,
+                continue_final_message=has_prefill,
+                add_generation_prompt=not has_prefill,
+            )
+            prompt = prompt[test_prompt.index("<query>") :]
+        return tokenizer.encode(prompt, add_special_tokens=False)
+    return tokenizer.encode(prompt)
 
 
 def _left_pad_prompts(prompts, max_length=None):
@@ -2462,6 +2776,17 @@ def main():
     parser = setup_arg_parser()
     args = parser.parse_args()
 
+    try:
+        decode_timing = _new_decode_timing_window(
+            args.decode_timing_skip,
+            args.decode_timing_evals,
+            max_tokens=args.max_tokens,
+        )
+    except ValueError as error:
+        parser.error(str(error))
+    if decode_timing is not None and args.draft_model is not None:
+        parser.error("decode timing does not support speculative generation")
+
     if args.seed is not None:
         mx.random.seed(args.seed)
 
@@ -2546,40 +2871,7 @@ def main():
     if args.chat_template_config is not None:
         template_kwargs = json.loads(args.chat_template_config)
 
-    prompt = args.prompt.replace("\\n", "\n").replace("\\t", "\t")
-    prompt = sys.stdin.read() if prompt == "-" else prompt
-    if not args.ignore_chat_template and tokenizer.has_chat_template:
-        if args.system_prompt is not None:
-            messages = [{"role": "system", "content": args.system_prompt}]
-        else:
-            messages = []
-        messages.append({"role": "user", "content": prompt})
-
-        has_prefill = args.prefill_response is not None
-        if has_prefill:
-            messages.append({"role": "assistant", "content": args.prefill_response})
-        prompt = tokenizer.apply_chat_template(
-            messages,
-            tokenize=False,
-            continue_final_message=has_prefill,
-            add_generation_prompt=not has_prefill,
-            **template_kwargs,
-        )
-
-        # Treat the prompt as a suffix assuming that the prefix is in the
-        # stored kv cache.
-        if using_cache:
-            messages[-1]["content"] = "<query>"
-            test_prompt = tokenizer.apply_chat_template(
-                messages,
-                tokenize=False,
-                continue_final_message=has_prefill,
-                add_generation_prompt=not has_prefill,
-            )
-            prompt = prompt[test_prompt.index("<query>") :]
-        prompt = tokenizer.encode(prompt, add_special_tokens=False)
-    else:
-        prompt = tokenizer.encode(prompt)
+    prompt = _prepare_prompt(args, tokenizer, using_cache, template_kwargs)
 
     if args.draft_model is not None:
         draft_model, draft_tokenizer = load(args.draft_model)
@@ -2597,12 +2889,14 @@ def main():
         xtc_threshold=args.xtc_threshold,
         xtc_special_tokens=tokenizer.encode("\n") + list(tokenizer.eos_token_ids),
     )
-    response = generate(
+    generated_token_ids = [] if args.print_token_ids else None
+    response = _generate(
         model,
         tokenizer,
         prompt,
         max_tokens=args.max_tokens,
         verbose=args.verbose,
+        token_ids=generated_token_ids,
         sampler=sampler,
         logits_processors=make_logits_processors(dict(args.logit_bias)),
         max_kv_size=args.max_kv_size,
@@ -2614,9 +2908,18 @@ def main():
         num_draft_tokens=args.num_draft_tokens,
         trace_config=trace_config,
         trace_state=generation_trace_state,
+        decode_timing=decode_timing,
+    )
+    decode_timing_stats = (
+        decode_timing.require_complete() if decode_timing is not None else None
     )
     if not args.verbose:
         print(response)
+    if generated_token_ids is not None:
+        print(_format_generated_token_ids(generated_token_ids))
+    if decode_timing_stats is not None:
+        print(_format_decode_timing(decode_timing_stats))
+        print(_format_decode_timing_json(decode_timing_stats))
 
 
 if __name__ == "__main__":

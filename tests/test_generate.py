@@ -1,11 +1,20 @@
 # Copyright © 2024 Apple Inc.
 
+import importlib
+import json
 import random
 import unittest
+from argparse import ArgumentTypeError
+from contextlib import redirect_stderr
+from io import StringIO
+from pathlib import Path
+from types import SimpleNamespace
 from typing import List
+from unittest.mock import Mock, patch
 
 import mlx.core as mx
 
+generate_module = importlib.import_module("mlx_lm.generate")
 from mlx_lm.generate import (
     BatchGenerator,
     GenerationResponse,
@@ -28,6 +37,296 @@ class TestGenerateArguments(unittest.TestCase):
             ["--logit-bias", "42:-100", "--logit-bias", "7:1.5"]
         )
         self.assertEqual(args.logit_bias, [(42, -100.0), (7, 1.5)])
+
+    def test_print_token_ids(self):
+        parser = setup_arg_parser()
+        self.assertFalse(parser.parse_args([]).print_token_ids)
+        self.assertTrue(parser.parse_args(["--print-token-ids"]).print_token_ids)
+
+    def test_prompt_token_ids(self):
+        parser = setup_arg_parser()
+        args = parser.parse_args([])
+        self.assertEqual(args.prompt, "hello")
+        self.assertIsNone(args.prompt_token_ids)
+
+        cases = [
+            ("1,2,3", [1, 2, 3]),
+            ("1 2 3", [1, 2, 3]),
+            ("1, 2 3", [1, 2, 3]),
+        ]
+        for value, expected in cases:
+            with self.subTest(value=value):
+                args = parser.parse_args(["--prompt-token-ids", value])
+                self.assertEqual(args.prompt_token_ids, expected)
+
+        with redirect_stderr(StringIO()):
+            with self.assertRaises(SystemExit):
+                parser.parse_args(["--prompt", "hello", "--prompt-token-ids", "1"])
+
+    def test_prompt_token_ids_file(self):
+        with patch.object(Path, "read_text", return_value="11, 12 13\n"):
+            self.assertEqual(
+                generate_module.parse_prompt_token_ids("@tokens.txt"),
+                [11, 12, 13],
+            )
+
+    def test_prompt_token_ids_invalid(self):
+        cases = ["", " ", "-1", "1,x", "1,,2", "1,"]
+        for value in cases:
+            with self.subTest(value=value):
+                with self.assertRaises(ArgumentTypeError):
+                    generate_module.parse_prompt_token_ids(value)
+        with self.assertRaises(ArgumentTypeError):
+            generate_module.parse_prompt_token_ids("@")
+        with patch.object(Path, "read_text", side_effect=OSError("missing")):
+            with self.assertRaisesRegex(ArgumentTypeError, "read prompt token IDs"):
+                generate_module.parse_prompt_token_ids("@missing.txt")
+
+    def test_prepare_prompt_token_ids_bypasses_tokenizer(self):
+        args = SimpleNamespace(prompt_token_ids=[151643, 872, 220])
+        tokenizer = Mock()
+        prompt = generate_module._prepare_prompt(args, tokenizer, False, {})
+        self.assertIs(prompt, args.prompt_token_ids)
+        tokenizer.assert_not_called()
+        self.assertEqual(tokenizer.mock_calls, [])
+
+    def test_prepare_text_prompt_unchanged(self):
+        args = SimpleNamespace(
+            prompt_token_ids=None,
+            prompt="hello",
+            ignore_chat_template=True,
+        )
+        tokenizer = Mock()
+        tokenizer.encode.return_value = [42]
+        self.assertEqual(
+            generate_module._prepare_prompt(args, tokenizer, False, {}),
+            [42],
+        )
+        tokenizer.encode.assert_called_once_with("hello")
+
+    def test_decode_timing_arguments(self):
+        args = setup_arg_parser().parse_args(
+            ["--decode-timing-skip", "1", "--decode-timing-evals", "3"]
+        )
+        self.assertEqual(args.decode_timing_skip, 1)
+        self.assertEqual(args.decode_timing_evals, 3)
+
+    def test_collect_generated_token_ids(self):
+        responses = [
+            GenerationResponse(
+                text="a",
+                token=123,
+                logprobs=None,
+                from_draft=False,
+                prompt_tokens=1,
+                prompt_tps=1.0,
+                generation_tokens=1,
+                generation_tps=1.0,
+                peak_memory=0.0,
+                finish_reason=None,
+            ),
+            GenerationResponse(
+                text="b",
+                token=456,
+                logprobs=None,
+                from_draft=False,
+                prompt_tokens=1,
+                prompt_tps=1.0,
+                generation_tokens=2,
+                generation_tps=1.0,
+                peak_memory=0.0,
+                finish_reason="length",
+            ),
+        ]
+        token_ids = []
+        with patch.object(generate_module, "stream_generate", return_value=responses):
+            text = generate_module._generate(
+                object(), object(), [], token_ids=token_ids
+            )
+        self.assertEqual(text, "ab")
+        self.assertEqual(token_ids, [123, 456])
+
+    def test_format_generated_token_ids(self):
+        line = generate_module._format_generated_token_ids([123, 456])
+        self.assertEqual(line, "Generated token IDs: [123, 456]")
+        self.assertEqual(
+            json.loads(line.split(": ", 1)[1]),
+            [123, 456],
+        )
+
+    def test_decode_timing_window(self):
+        now = 0
+        synchronizations = 0
+
+        def clock():
+            return now
+
+        def advance(nanoseconds):
+            nonlocal now
+            now += nanoseconds
+
+        def synchronize():
+            nonlocal synchronizations
+            synchronizations += 1
+            advance(2_000_000)
+
+        window = generate_module._DecodeTimingWindow(
+            1,
+            3,
+            now=clock,
+            synchronize=synchronize,
+        )
+        window.before_evaluation(0)
+        advance(100_000_000)
+        window.after_evaluation(0)
+
+        window.before_evaluation(1)
+        advance(10_000_000)
+        window.after_evaluation(1)
+        window.pause()
+        advance(50_000_000)
+        window.resume()
+        advance(20_000_000)
+        window.after_evaluation(2)
+        advance(30_000_000)
+        window.after_evaluation(3)
+
+        stats = window.require_complete()
+        self.assertEqual(synchronizations, 2)
+        self.assertEqual(stats.completed_evaluations, 3)
+        self.assertEqual(stats.elapsed_ns, 62_000_000)
+        self.assertAlmostEqual(stats.evaluations_per_second, 3 / 0.062)
+        self.assertEqual(
+            stats.as_dict(),
+            {
+                "skip": 1,
+                "requested_evaluations": 3,
+                "completed_evaluations": 3,
+                "elapsed_ns": 62_000_000,
+                "evaluations_per_second": 3 / 0.062,
+                "complete": True,
+            },
+        )
+
+    def test_decode_timing_window_incomplete(self):
+        now = 0
+        synchronizations = 0
+
+        def synchronize():
+            nonlocal synchronizations
+            synchronizations += 1
+
+        window = generate_module._DecodeTimingWindow(
+            0,
+            2,
+            now=lambda: now,
+            synchronize=synchronize,
+        )
+        window.before_evaluation(0)
+        now = 5_000_000
+        window.after_evaluation(0)
+
+        stats = window.stats()
+        self.assertFalse(stats.complete)
+        self.assertEqual(stats.completed_evaluations, 1)
+        self.assertEqual(stats.evaluations_per_second, 0)
+        self.assertEqual(synchronizations, 1)
+        with self.assertRaisesRegex(RuntimeError, "completed 1 of 2"):
+            window.require_complete()
+
+    def test_decode_timing_fails_closed_on_early_stop(self):
+        now = 0
+        window = generate_module._DecodeTimingWindow(
+            0,
+            2,
+            now=lambda: now,
+            synchronize=lambda: None,
+        )
+        window.before_evaluation(0)
+        now = 5_000_000
+        window.after_evaluation(0)
+        responses = [
+            GenerationResponse(
+                text="",
+                token=2,
+                logprobs=None,
+                from_draft=False,
+                prompt_tokens=1,
+                prompt_tps=1.0,
+                generation_tokens=1,
+                generation_tps=1.0,
+                peak_memory=0.0,
+                finish_reason="stop",
+            )
+        ]
+        token_ids = []
+        with patch.object(generate_module, "stream_generate", return_value=responses):
+            with self.assertRaisesRegex(RuntimeError, "completed 1 of 2"):
+                generate_module._generate(
+                    object(),
+                    object(),
+                    [],
+                    token_ids=token_ids,
+                    decode_timing=window,
+                )
+        self.assertEqual(token_ids, [2])
+
+    def test_decode_timing_window_config(self):
+        cases = [
+            (-1, 1, "skip must be non-negative"),
+            (0, -1, "evaluations must be non-negative"),
+            (1, 0, "skip requires"),
+        ]
+        for skip, evaluations, error in cases:
+            with self.subTest(skip=skip, evaluations=evaluations):
+                with self.assertRaisesRegex(ValueError, error):
+                    generate_module._new_decode_timing_window(skip, evaluations)
+        self.assertIsNone(generate_module._new_decode_timing_window(0, 0))
+        with self.assertRaisesRegex(ValueError, "exceeds max tokens 3"):
+            generate_module._new_decode_timing_window(1, 3, max_tokens=3)
+
+    def test_decode_timing_rejects_speculative_generation(self):
+        window = generate_module._DecodeTimingWindow(
+            0,
+            1,
+            now=lambda: 0,
+            synchronize=lambda: None,
+        )
+        responses = generate_module.stream_generate(
+            object(),
+            object(),
+            [],
+            draft_model=object(),
+            decode_timing=window,
+        )
+        with self.assertRaisesRegex(ValueError, "does not support speculative"):
+            next(responses)
+
+    def test_format_decode_timing(self):
+        stats = generate_module.DecodeTimingStats(
+            skip=1,
+            requested_evaluations=3,
+            completed_evaluations=3,
+            elapsed_ns=60_000_000,
+            evaluations_per_second=50.0,
+            complete=True,
+        )
+        self.assertEqual(
+            generate_module._format_decode_timing(stats),
+            "Steady decode: 3 evaluations, 50.000 evaluations-per-sec "
+            "(0.060s, skip 1)",
+        )
+        line = generate_module._format_decode_timing_json(stats)
+        self.assertEqual(
+            line,
+            "Steady decode JSON: "
+            '{"skip":1,"requested_evaluations":3,"completed_evaluations":3,'
+            '"elapsed_ns":60000000,"evaluations_per_second":50.0,"complete":true}',
+        )
+        self.assertEqual(
+            json.loads(line.split(": ", 1)[1]),
+            stats.as_dict(),
+        )
 
 
 class TestGenerate(unittest.TestCase):
