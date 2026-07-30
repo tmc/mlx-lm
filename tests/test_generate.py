@@ -13,11 +13,21 @@ from mlx_lm.generate import (
     batch_generate,
     generate,
     generate_step,
+    setup_arg_parser,
     stream_generate,
 )
 from mlx_lm.models.cache import KVCache, RotatingKVCache
 from mlx_lm.sample_utils import make_logits_processors, make_sampler
 from mlx_lm.utils import load
+
+
+class TestGenerateArguments(unittest.TestCase):
+
+    def test_logit_bias(self):
+        args = setup_arg_parser().parse_args(
+            ["--logit-bias", "42:-100", "--logit-bias", "7:1.5"]
+        )
+        self.assertEqual(args.logit_bias, [(42, -100.0), (7, 1.5)])
 
 
 class TestGenerate(unittest.TestCase):

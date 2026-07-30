@@ -33,7 +33,7 @@ from .models.cache import (
     TokenBuffer,
     load_prompt_cache,
 )
-from .sample_utils import make_sampler
+from .sample_utils import make_logits_processors, make_sampler
 from .tokenizer_utils import TokenizerWrapper
 from .utils import does_model_support_input_embeddings, load
 
@@ -53,6 +53,14 @@ DEFAULT_QUANTIZED_KV_START = 5000
 
 def str2bool(string):
     return string.lower() not in ["false", "f"]
+
+
+def parse_logit_bias(value):
+    try:
+        token, bias = value.split(":", 1)
+        return int(token), float(bias)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("expected TOKEN:BIAS") from error
 
 
 def setup_arg_parser():
@@ -109,6 +117,14 @@ def setup_arg_parser():
     )
     parser.add_argument(
         "--temp", type=float, default=DEFAULT_TEMP, help="Sampling temperature"
+    )
+    parser.add_argument(
+        "--logit-bias",
+        action="append",
+        default=[],
+        type=parse_logit_bias,
+        metavar="TOKEN:BIAS",
+        help="Add BIAS to TOKEN logits; may be repeated.",
     )
     parser.add_argument(
         "--top-p", type=float, default=DEFAULT_TOP_P, help="Sampling top-p"
@@ -2588,6 +2604,7 @@ def main():
         max_tokens=args.max_tokens,
         verbose=args.verbose,
         sampler=sampler,
+        logits_processors=make_logits_processors(dict(args.logit_bias)),
         max_kv_size=args.max_kv_size,
         prompt_cache=prompt_cache if using_cache else None,
         kv_bits=args.kv_bits,
